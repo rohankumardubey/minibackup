@@ -122,6 +122,20 @@ static int file_exists(const char* path) {
   return access(path, F_OK) == 0;
 }
 
+static int safe_relative_path(const char* path) {
+  if (!path || !path[0] || path[0] == '/') return 0;
+  const char* segment = path;
+  for (const char* cursor = path; ; ++cursor) {
+    if (*cursor == '/' || *cursor == '\0') {
+      size_t len = (size_t)(cursor - segment);
+      if (len == 2 && segment[0] == '.' && segment[1] == '.') return 0;
+      if (*cursor == '\0') break;
+      segment = cursor + 1;
+    }
+  }
+  return 1;
+}
+
 // portable CPU count
 static int cpu_count(void) {
 #if defined(__APPLE__)
@@ -150,7 +164,8 @@ static void chunk_path(char out[PATH_MAX], const char* repo, const char hashHex[
     mkdirs(dir);
     atomic_store(&g_subdir_ready[idx], 1);
   }
-  snprintf(out, PATH_MAX, "%s/%c%c/%s.zst", repo, hashHex[0], hashHex[1], hashHex);
+  snprintf(out, PATH_MAX, "%s/%s/%c%c/%s.zst", repo, CHUNKS_DIR,
+           hashHex[0], hashHex[1], hashHex);
 }
 
 // read whole file into memory (compressed), then decompress into buffer sized to expected_len
@@ -208,6 +223,12 @@ static void fe_push_chunk(FileEntry* fe, const char* hash, int size, long long o
   fe->chunks[fe->n_chunks].size = size;
   fe->chunks[fe->n_chunks].offset = offset;
   fe->n_chunks++;
+}
+
+static void fe_free(FileEntry* fe) {
+  free(fe->path);
+  for (int i = 0; i < fe->n_chunks; ++i) free(fe->chunks[i].hash);
+  free(fe->chunks);
 }
 
 static void snap_push_file(Snapshot* s, const FileEntry* fe_src) {
@@ -296,14 +317,15 @@ static void fv_push(FileVec* fv, const char* full, const char* rel){
   fv->n++;
 }
 
-static void walk_collect(const char* src_root, const char* rel, FileVec* out){
+static int walk_collect(const char* src_root, const char* rel, FileVec* out){
   char path[PATH_MAX];
   if (rel && rel[0]) snprintf(path, sizeof(path), "%s/%s", src_root, rel);
   else snprintf(path, sizeof(path), "%s", src_root);
 
   DIR* d = opendir(path);
-  if (!d) { perror("opendir"); return; }
+  if (!d) { perror(path); return -1; }
 
+  int result = 0;
   struct dirent* ent;
   while ((ent = readdir(d)) != NULL) {
     if (!strcmp(ent->d_name, ".") || !strcmp(ent->d_name, "..")) continue;
@@ -316,14 +338,19 @@ static void walk_collect(const char* src_root, const char* rel, FileVec* out){
     snprintf(child_full, sizeof(child_full), "%s/%s", src_root, child_rel);
 
     struct stat st;
-    if (lstat(child_full, &st) != 0) { perror("lstat"); continue; }
+    if (lstat(child_full, &st) != 0) {
+      fprintf(stderr, "lstat %s: %s\n", child_full, strerror(errno));
+      result = -1;
+      continue;
+    }
     if (S_ISDIR(st.st_mode)) {
-      walk_collect(src_root, child_rel, out);
+      if (walk_collect(src_root, child_rel, out) != 0) result = -1;
     } else if (S_ISREG(st.st_mode)) {
       fv_push(out, child_full, child_rel);
     }
   }
   closedir(d);
+  return result;
 }
 
 // chunk claim (avoid duplicate compression across threads)
@@ -345,6 +372,7 @@ typedef struct {
   const char* repo;
   FileVec* files;
   atomic_int next;
+  atomic_int errors;
   pthread_mutex_t snap_mu;
   Snapshot* snap;
 } Work;
@@ -371,7 +399,16 @@ static void *worker_fn(void* arg){
     const char* rel  = w->files->v[i].rel;
 
     struct stat st;
-    if (stat(full, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+    if (stat(full, &st) != 0) {
+      fprintf(stderr, "cannot read metadata for %s: %s\n", full, strerror(errno));
+      atomic_fetch_add(&w->errors, 1);
+      continue;
+    }
+    if (!S_ISREG(st.st_mode)) {
+      fprintf(stderr, "source changed while backing up; no longer a file: %s\n", full);
+      atomic_fetch_add(&w->errors, 1);
+      continue;
+    }
 
     FileEntry fe = {0};
     fe.path = strdup(rel);
@@ -380,11 +417,17 @@ static void *worker_fn(void* arg){
     fe.mod_time = st.st_mtime;
 
     FILE* f = fopen(full, "rb");
-    if (!f) { perror("open file"); free(fe.path); continue; }
+    if (!f) {
+      fprintf(stderr, "open %s: %s\n", full, strerror(errno));
+      fe_free(&fe);
+      atomic_fetch_add(&w->errors, 1);
+      continue;
+    }
 
     uint8_t* buf = (uint8_t*)malloc(CHUNK_SIZE);
     if (!buf) die("malloc in_buf");
     long long offset = 0;
+    bool file_failed = false;
 
     while (1) {
       size_t n = fread(buf, 1, CHUNK_SIZE, f);
@@ -405,6 +448,11 @@ static void *worker_fn(void* arg){
         } else {
           // someone else is writing it; wait briefly for the file to appear
           for (int t=0; t<100 && !file_exists(cpath); ++t) usleep(1000);
+          if (!file_exists(cpath)) {
+            fprintf(stderr, "chunk writer did not publish %s\n", cpath);
+            file_failed = true;
+            break;
+          }
           pthread_mutex_lock(&w->snap_mu);
           w->snap->reused_chunks += 1;
           pthread_mutex_unlock(&w->snap_mu);
@@ -420,8 +468,23 @@ static void *worker_fn(void* arg){
       if (n < CHUNK_SIZE) break;
     }
 
+    if (ferror(f)) {
+      fprintf(stderr, "read %s: %s\n", full, strerror(errno));
+      file_failed = true;
+    }
+    if (offset != fe.size) {
+      fprintf(stderr, "source size changed while reading: %s\n", full);
+      file_failed = true;
+    }
+
     fclose(f);
     free(buf);
+
+    if (file_failed) {
+      fe_free(&fe);
+      atomic_fetch_add(&w->errors, 1);
+      continue;
+    }
 
     pthread_mutex_lock(&w->snap_mu);
     w->snap->total_files += 1;
@@ -438,9 +501,13 @@ static void *worker_fn(void* arg){
 // commands
 
 static void now_id(char out[32]) {
-  time_t t = time(NULL); struct tm tm;
-  gmtime_r(&t, &tm);
-  strftime(out, 32, "%Y%m%d-%H%M%S", &tm);
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  struct tm tm;
+  gmtime_r(&ts.tv_sec, &tm);
+  char base[24];
+  strftime(base, sizeof(base), "%Y%m%d-%H%M%S", &tm);
+  snprintf(out, 32, "%s-%09ld", base, ts.tv_nsec);
 }
 
 static void cmd_backup(const char* src, const char* repo) {
@@ -458,13 +525,16 @@ static void cmd_backup(const char* src, const char* repo) {
 
   // collect all files
   FileVec fv = {0};
-  walk_collect(src, "", &fv);
+  if (walk_collect(src, "", &fv) != 0) {
+    fprintf(stderr, "failed to scan the complete source tree\n");
+    exit(3);
+  }
 
   // small thread pool
   int workers = cpu_count();
   if (workers < 1) workers = 1;
 
-  Work w = { .repo=repo, .files=&fv, .next=0, .snap=&s };
+  Work w = { .repo=repo, .files=&fv, .next=0, .errors=0, .snap=&s };
   pthread_mutex_init(&w.snap_mu, NULL);
 
   pthread_t* tids = (pthread_t*)calloc(workers, sizeof(pthread_t));
@@ -472,6 +542,12 @@ static void cmd_backup(const char* src, const char* repo) {
   for (int t=0; t<workers; ++t) pthread_join(tids[t], NULL);
   free(tids);
   pthread_mutex_destroy(&w.snap_mu);
+
+  int errors = atomic_load(&w.errors);
+  if (errors != 0) {
+    fprintf(stderr, "backup failed for %d file(s); manifest was not created\n", errors);
+    exit(3);
+  }
 
   s.finished = time(NULL);
   snapshot_to_json(&s, repo);
@@ -525,6 +601,11 @@ static void cmd_restore(const char* repo, const char* snap_id, const char* dst) 
   size_t idx; json_t* jfe;
   json_array_foreach(files, idx, jfe) {
     const char* path = json_string_value(json_object_get(jfe, "path"));
+    if (!safe_relative_path(path)) {
+      fprintf(stderr, "unsafe path in manifest: %s\n", path ? path : "(null)");
+      json_decref(j);
+      exit(3);
+    }
     long long size = json_integer_value(json_object_get(jfe, "size"));
     unsigned int mode = (unsigned int)json_integer_value(json_object_get(jfe, "mode"));
     time_t mod_time = (time_t)json_integer_value(json_object_get(jfe, "mod_time"));
@@ -567,7 +648,8 @@ static void cmd_verify(const char* repo, const char* snap_id) {
   json_t* files = json_object_get(j, "files");
   if (!json_is_array(files)) { json_decref(j); die("manifest files"); }
   size_t idx; json_t* jfe;
-  int missing = 0;
+  int corrupt = 0;
+  int checked = 0;
   json_array_foreach(files, idx, jfe) {
     json_t* jchunks = json_object_get(jfe, "chunks");
     size_t jci; json_t* jc;
@@ -575,12 +657,26 @@ static void cmd_verify(const char* repo, const char* snap_id) {
       const char* h = json_string_value(json_object_get(jc, "hash"));
       char cpath[PATH_MAX]; snprintf(cpath, sizeof(cpath), "%s/%s/%c%c/%s.zst",
                                      repo, CHUNKS_DIR, h[0], h[1], h);
-      if (!file_exists(cpath)) { printf("missing: %s\n", h); missing++; }
+      if (!file_exists(cpath)) {
+        printf("missing: %s\n", h);
+        corrupt++;
+        continue;
+      }
+      int expected = (int)json_integer_value(json_object_get(jc, "size"));
+      size_t out_len = 0;
+      void* data = zstd_decompress_file_exact(cpath, (size_t)expected, &out_len);
+      char actual[65]; sha256_hex(data, out_len, actual);
+      free(data);
+      checked++;
+      if (out_len != (size_t)expected || strcmp(actual, h) != 0) {
+        printf("corrupt: %s\n", h);
+        corrupt++;
+      }
     }
   }
   json_decref(j);
-  if (missing == 0) { printf("Snapshot %s: all chunks present.\n", snap_id); }
-  else { printf("Snapshot %s: %d missing chunks.\n", snap_id, missing); exit(4); }
+  if (corrupt == 0) { printf("Snapshot %s: %d chunks verified.\n", snap_id, checked); }
+  else { printf("Snapshot %s: %d corrupt or missing chunks.\n", snap_id, corrupt); exit(4); }
 }
 
 // arg parsing and main

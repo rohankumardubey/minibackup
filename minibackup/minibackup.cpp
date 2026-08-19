@@ -9,11 +9,10 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include <thread>   // std::thread, std::this_thread::get_id, hardware_concurrency
-#include <mutex>    // std::mutex, std::lock_guard
-#include <atomic>   // std::atomic
-#include <chrono>   // time_since_epoch() used in tmp filename
-
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include <unordered_map>
 
 #include <openssl/sha.h>
 #include <zstd.h>
@@ -80,13 +79,19 @@ static fs::path manifest_path(const fs::path& repo, const std::string& snapId){
   return repo / kManifestsDir / (snapId + ".json");
 }
 static std::string now_id(){
-  std::time_t t = std::time(nullptr); std::tm tm{};
+  auto now = std::chrono::system_clock::now();
+  std::time_t t = std::chrono::system_clock::to_time_t(now); std::tm tm{};
 #if defined(_WIN32)
   gmtime_s(&tm, &t);
 #else
   gmtime_r(&t, &tm);
 #endif
-  char buf[32]; std::strftime(buf,sizeof(buf),"%Y%m%d-%H%M%S",&tm); return buf;
+  char base[24]; std::strftime(base,sizeof(base),"%Y%m%d-%H%M%S",&tm);
+  auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(
+    now.time_since_epoch()).count() % 1000000000;
+  char buf[40]; std::snprintf(buf, sizeof(buf), "%s-%09lld", base,
+    static_cast<long long>(nanos));
+  return buf;
 }
 
 static void atomic_write(const fs::path& dst, const std::vector<unsigned char>& data) {
@@ -172,6 +177,10 @@ static ProcessResult process_file(const fs::path& full, const fs::path& rel, con
     offset += got;
     if(static_cast<size_t>(got) < kChunkSize) break;
   }
+  if (in.bad()) throw std::runtime_error("read failed: " + full.string());
+  if (offset != static_cast<long long>(s)) {
+    throw std::runtime_error("source size changed while reading: " + full.string());
+  }
   return res;
 }
 
@@ -204,6 +213,7 @@ static Snapshot do_backup(const fs::path& src, const fs::path& repo) {
   unsigned workers = std::max(1u, std::thread::hardware_concurrency());
   std::atomic<size_t> next{0};
   std::mutex agg_mu;
+  std::vector<std::string> errors;
 
   auto worker = [&]() {
     while (true) {
@@ -221,7 +231,7 @@ static Snapshot do_backup(const fs::path& src, const fs::path& repo) {
         snap.files.push_back(std::move(pr.entry));
       } catch (const std::exception& e) {
         std::lock_guard<std::mutex> lk(agg_mu);
-        std::cerr << "Error: " << rel << ": " << e.what() << "\n";
+        errors.push_back(rel.generic_string() + ": " + e.what());
       }
     }
   };
@@ -231,14 +241,18 @@ static Snapshot do_backup(const fs::path& src, const fs::path& repo) {
   for (unsigned t = 0; t < workers; ++t) pool.emplace_back(worker);
   for (auto& th : pool) th.join();
 
+  if (!errors.empty()) {
+    throw std::runtime_error(
+      "backup failed for " + std::to_string(errors.size()) +
+      " file(s); first error: " + errors.front());
+  }
+
   snap.finished = std::time(nullptr);
 
-  // Write manifest
+  // Publish the manifest only after every file was backed up successfully.
   fs::path mp = manifest_path(repo, snap.id);
-  ensure_dir(mp.parent_path());
-  std::ofstream out(mp);
-  out << std::setw(2) << json(snap) << "\n";
-  out.close();
+  std::string manifest = json(snap).dump(2) + "\n";
+  atomic_write(mp, std::vector<unsigned char>(manifest.begin(), manifest.end()));
 
   std::cout << "Snapshot " << snap.id << " created. Files: " << snap.total_files
             << ", Bytes: " << snap.total_bytes
@@ -275,7 +289,12 @@ static void list_snapshots(const fs::path& repo){
 static void do_restore(const fs::path& repo, const std::string& id, const fs::path& dst){
   Snapshot s = load_snapshot(manifest_path(repo, id));
   for(const auto& fe : s.files){
-    fs::path outPath = dst / fs::path(fe.path);
+    fs::path relative = fs::path(fe.path);
+    if (relative.is_absolute() || std::any_of(relative.begin(), relative.end(),
+        [](const fs::path& part){ return part == ".."; })) {
+      throw std::runtime_error("unsafe path in manifest: " + fe.path);
+    }
+    fs::path outPath = dst / relative;
     ensure_dir(outPath.parent_path());
     fs::path tmp = outPath; tmp += ".tmp";
     std::ofstream out(tmp, std::ios::binary);
@@ -304,16 +323,47 @@ static void do_restore(const fs::path& repo, const std::string& id, const fs::pa
 
 static void do_verify(const fs::path& repo, const std::string& id){
   Snapshot s = load_snapshot(manifest_path(repo, id));
-  std::vector<std::string> missing;
-  for(const auto& fe : s.files) for(const auto& cr : fe.chunks){
-    fs::path p = chunk_path(repo, cr.hash); if(!file_exists(p)) missing.push_back(cr.hash);
+  std::unordered_map<std::string, int> unique;
+  for (const auto& fe : s.files) for (const auto& cr : fe.chunks) {
+    unique.emplace(cr.hash, cr.size);
   }
-  if(missing.empty()) std::cout << "Snapshot " << id << ": all chunks present.\n";
-  else{
-    std::cout << "Snapshot " << id << ": " << missing.size() << " missing chunks.\n";
-    for(auto& h:missing) std::cout << "  - " << h << "\n";
-    throw std::runtime_error("integrity check failed");
+
+  std::vector<std::pair<std::string, int>> chunks(unique.begin(), unique.end());
+  std::atomic<size_t> next{0};
+  std::mutex errors_mu;
+  std::vector<std::string> errors;
+  unsigned workers = std::min<unsigned>(
+    std::max(1u, std::thread::hardware_concurrency()),
+    std::max<size_t>(1, chunks.size()));
+
+  auto worker = [&]() {
+    for (;;) {
+      size_t index = next.fetch_add(1, std::memory_order_relaxed);
+      if (index >= chunks.size()) break;
+      const auto& [hash, size] = chunks[index];
+      try {
+        fs::path path = chunk_path(repo, hash);
+        auto data = zstd_decompress_file_exact(path, static_cast<size_t>(size));
+        if (data.size() != static_cast<size_t>(size) || sha256_hex(data.data(), data.size()) != hash) {
+          throw std::runtime_error("content hash mismatch");
+        }
+      } catch (const std::exception& error) {
+        std::lock_guard<std::mutex> lock(errors_mu);
+        errors.push_back(hash + ": " + error.what());
+      }
+    }
+  };
+
+  std::vector<std::thread> pool;
+  for (unsigned i = 0; i < workers; ++i) pool.emplace_back(worker);
+  for (auto& thread : pool) thread.join();
+
+  if (!errors.empty()) {
+    for (const auto& error : errors) std::cerr << "corrupt: " << error << "\n";
+    throw std::runtime_error(
+      "integrity check failed for " + std::to_string(errors.size()) + " chunk(s)");
   }
+  std::cout << "Snapshot " << id << ": " << chunks.size() << " unique chunks verified.\n";
 }
 
 static void req(bool c, const std::string& m){ if(!c){ std::cerr<<m<<"\n"; std::exit(2);} }

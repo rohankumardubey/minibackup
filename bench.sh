@@ -5,7 +5,9 @@ set -euo pipefail
 IFS=$'\n\t'
 
 # ------------------------------ paths ------------------------------
-ROOT="${ROOT:-$PWD/bench_workspace}"
+BENCH_ROOT="${BENCH_ROOT:-$PWD/bench_workspace}"
+if [[ "$BENCH_ROOT" != /* ]]; then BENCH_ROOT="$PWD/$BENCH_ROOT"; fi
+BENCH_ROOT="${BENCH_ROOT%/}"
 
 CPP_SRC="$PWD/minibackup/minibackup.cpp"
 CPP_BIN="${CPP_BIN:-$PWD/minibackup/minibackup}"
@@ -21,17 +23,55 @@ FILES_RAND="${FILES_RAND:-2}"
 FILE_SIZE_MB="${FILE_SIZE_MB:-256}"
 RUNS="${RUNS:-2}"
 
-DATA_V1="$ROOT/data_v1"
-DATA_V2="$ROOT/data_v2"
-REPO_CPP="$ROOT/repo_cpp"
-REPO_RS="$ROOT/repo_rs"
-REPO_C="$ROOT/repo_c"
+DATA_V1="$BENCH_ROOT/data_v1"
+DATA_V2="$BENCH_ROOT/data_v2"
+REPO_CPP="$BENCH_ROOT/repo_cpp"
+REPO_RS="$BENCH_ROOT/repo_rs"
+REPO_C="$BENCH_ROOT/repo_c"
 
 CC_BIN="${CC_BIN:-cc}"
 CXX_BIN="${CXX_BIN:-c++}"
 
 log()  { printf '\033[1;34m[bench]\033[0m %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
+
+# --------------------------- dependency checks ---------------------------
+check_dependencies() {
+  local os
+  os="$(uname)"
+
+  if [[ "$os" == "Darwin" ]]; then
+    if ! have brew; then
+      echo "error: Homebrew is required to build the native implementations" >&2
+      echo "install it from https://brew.sh and rerun ./bench.sh" >&2
+      exit 1
+    fi
+
+    local -a missing=()
+    local formula
+    for formula in openssl@3 zstd jansson nlohmann-json; do
+      if ! brew list --versions "$formula" >/dev/null 2>&1; then
+        missing+=( "$formula" )
+      fi
+    done
+
+    if (( ${#missing[@]} > 0 )); then
+      echo "error: missing Homebrew build dependencies" >&2
+      printf 'install them with: brew install' >&2
+      printf ' %s' "${missing[@]}" >&2
+      printf '\n' >&2
+      exit 1
+    fi
+  fi
+
+  if ! have cargo; then
+    echo "error: cargo is required to build the Rust implementation" >&2
+    if [[ "$os" == "Darwin" ]]; then
+      echo "install it with: brew install rust" >&2
+    fi
+    exit 1
+  fi
+}
 
 # ------------------------------ build steps ------------------------------
 build_cpp() {
@@ -44,9 +84,10 @@ build_cpp() {
   local -a LIBS=( -lcrypto -lzstd )
 
   if [[ "$os" == "Darwin" ]]; then
-    local OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
-    local ZSTD_PREFIX="$(brew --prefix zstd 2>/dev/null || true)"
-    local JSON_PREFIX="$(brew --prefix nlohmann-json 2>/dev/null || true)"  # header-only
+    local OPENSSL_PREFIX ZSTD_PREFIX JSON_PREFIX
+    OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+    ZSTD_PREFIX="$(brew --prefix zstd 2>/dev/null || true)"
+    JSON_PREFIX="$(brew --prefix nlohmann-json 2>/dev/null || true)"  # header-only
 
     [[ -n "$OPENSSL_PREFIX" ]] && INC+=( -I"$OPENSSL_PREFIX/include" ) && LIBS+=( -L"$OPENSSL_PREFIX/lib" )
     [[ -n "$ZSTD_PREFIX"    ]] && INC+=( -I"$ZSTD_PREFIX/include"    ) && LIBS+=( -L"$ZSTD_PREFIX/lib" )
@@ -77,9 +118,10 @@ build_c() {
   local -a LIBS=( -lcrypto -lzstd -ljansson )
 
   if [[ "$os" == "Darwin" ]]; then
-    local OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
-    local ZSTD_PREFIX="$(brew --prefix zstd 2>/dev/null || true)"
-    local JANSSON_PREFIX="$(brew --prefix jansson 2>/dev/null || true)"
+    local OPENSSL_PREFIX ZSTD_PREFIX JANSSON_PREFIX
+    OPENSSL_PREFIX="$(brew --prefix openssl@3 2>/dev/null || true)"
+    ZSTD_PREFIX="$(brew --prefix zstd 2>/dev/null || true)"
+    JANSSON_PREFIX="$(brew --prefix jansson 2>/dev/null || true)"
     CFLAGS+=( -D_DARWIN_C_SOURCE )
 
     [[ -n "$OPENSSL_PREFIX" ]] && INC+=( -I"$OPENSSL_PREFIX/include" ) && LIBS+=( -L"$OPENSSL_PREFIX/lib" )
@@ -110,11 +152,11 @@ build_rs() {
 # --------------------------- dataset generators -----------------------------
 filesize() { if [[ "$(uname)" == "Darwin" ]]; then stat -f%z "$1"; else stat -c%s "$1"; fi; }
 
-gen_compressible() { dd if=/dev/zero of="$1" bs=1m count="$2" status=none; }
+gen_compressible() { dd if=/dev/zero of="$1" bs=1048576 count="$2" status=none; }
 
 gen_pseudorand() {
   local outfile="$1"; local size_mb="$2"; local seed="$3"
-  dd if=/dev/zero bs=1m count="$size_mb" status=none \
+  dd if=/dev/zero bs=1048576 count="$size_mb" status=none \
     | openssl enc -aes-256-ctr -pbkdf2 -pass pass:"$seed" -nosalt > "$outfile"
 }
 
@@ -126,9 +168,29 @@ clone_tree() {
   (cd "$src" && tar -cf - .) | (cd "$dst" && tar -xf -)
 }
 
+reset_managed_dir() {
+  local dir="$1"
+  case "$dir" in
+    "$DATA_V1"|"$DATA_V2"|"$REPO_CPP"|"$REPO_RS"|"$REPO_C") ;;
+    *) echo "refusing to replace unmanaged benchmark directory: '$dir'" >&2; return 1 ;;
+  esac
+  rm -rf -- "$dir"
+  mkdir -p "$dir"
+}
+
 gen_dataset() {
-  rm -rf "$ROOT"
-  mkdir -p "$DATA_V1" "$DATA_V2" "$REPO_CPP" "$REPO_RS" "$REPO_C"
+  case "$BENCH_ROOT" in
+    ""|/|"$PWD")
+      echo "refusing to replace unsafe BENCH_ROOT: '$BENCH_ROOT'" >&2
+      exit 1
+      ;;
+  esac
+  mkdir -p "$BENCH_ROOT"
+  reset_managed_dir "$DATA_V1"
+  reset_managed_dir "$DATA_V2"
+  reset_managed_dir "$REPO_CPP"
+  reset_managed_dir "$REPO_RS"
+  reset_managed_dir "$REPO_C"
 
   local total_mb=$(( (FILES_COMP + FILES_RAND) * FILE_SIZE_MB ))
   log "Generating dataset v1 in '$DATA_V1' (~${total_mb} MiB, non-parallel)"
@@ -136,14 +198,16 @@ gen_dataset() {
   for ((i=1; i<=FILES_COMP; i++)); do
     local f="$DATA_V1/comp_${i}.bin"
     log "  -> creating $(basename "$f") (${FILE_SIZE_MB} MiB zeros)"
-    local t0=$(date +%s); gen_compressible "$f" "$FILE_SIZE_MB"; local t1=$(date +%s)
+    local t0 t1
+    t0="$(date +%s)"; gen_compressible "$f" "$FILE_SIZE_MB"; t1="$(date +%s)"
     log "     done size=$(filesize "$f") bytes elapsed=$((t1-t0))s"
   done
 
   for ((i=1; i<=FILES_RAND; i++)); do
     local f="$DATA_V1/rand_${i}.bin"
     log "  -> creating $(basename "$f") (${FILE_SIZE_MB} MiB AES-CTR pseudo-random)"
-    local t0=$(date +%s); gen_pseudorand "$f" "$FILE_SIZE_MB" "$i"; local t1=$(date +%s)
+    local t0 t1
+    t0="$(date +%s)"; gen_pseudorand "$f" "$FILE_SIZE_MB" "$i"; t1="$(date +%s)"
     log "     done size=$(filesize "$f") bytes elapsed=$((t1-t0))s"
   done
 
@@ -153,9 +217,10 @@ gen_dataset() {
   log "Mutating 1 MiB at mid-file in each v2 file to show dedupe"
   for f in "$DATA_V2"/*.bin; do
     local mid=$(( FILE_SIZE_MB / 2 ))
-    local patch="$ROOT/_patch_$(basename "$f")"
+    local patch
+    patch="$BENCH_ROOT/_patch_$(basename "$f")"
     gen_pseudorand "$patch" 1 "$(basename "$f")_patch"
-    dd if="$patch" of="$f" bs=1m seek="$mid" conv=notrunc status=none
+    dd if="$patch" of="$f" bs=1048576 seek="$mid" conv=notrunc status=none
     rm -f "$patch"
   done
 }
@@ -181,10 +246,16 @@ run_once() {
 import time; print(f"{time.time():.6f}")
 PY
 )"
+  else
+    start_ts="$(date +%s)"
   fi
 
-  "$bin" backup --src "$src" --repo "$repo" >"$out" 2>"$err"
-  local ec=$?
+  local ec
+  if "$bin" backup --src "$src" --repo "$repo" >"$out" 2>"$err"; then
+    ec=0
+  else
+    ec=$?
+  fi
 
   if have python3; then
     end_ts="$(python3 - <<'PY'
@@ -196,8 +267,8 @@ s=float("${start_ts}"); e=float("${end_ts}"); print(f"{max(e-s,0.0):.2f}")
 PY
 )"
   else
-    real_s="$(grep '^real ' "$err" | awk '{print $2}' | tail -1)"
-    [[ -z "${real_s:-}" ]] && real_s="n/a"
+    end_ts="$(date +%s)"
+    real_s="$((end_ts - start_ts))"
   fi
 
   local ok="0"
@@ -232,10 +303,23 @@ PY
   printf '%s|%s|%s|%s|%s\n' "${real_s}" "${bytes}" "${mbps}" "${stored:-n/a}" "${dedupe}"
 }
 
+reset_repo() {
+  local repo="$1"
+  reset_managed_dir "$repo"
+}
+
 best_of() {
   local label="$1"; local bin="$2"; local src="$3"; local repo="$4"
+  local base_src="${5:-}"
   local best_line="" best_secs=""
   for ((i=1; i<=RUNS; i++)); do
+    reset_repo "$repo"
+    if [[ -n "$base_src" ]]; then
+      if ! "$bin" backup --src "$base_src" --repo "$repo" >/dev/null; then
+        echo "[warn] failed to seed $label repository for incremental run" >&2
+        continue
+      fi
+    fi
     local line secs; line="$(run_once "$bin" "$src" "$repo")"
     secs="$(cut -d'|' -f1 <<<"$line")"
     if [[ "$secs" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
@@ -252,6 +336,7 @@ best_of() {
 
 # ---------------------------------- main ------------------------------------
 main() {
+  check_dependencies
   log "Compiling all targets…"
   build_cpp
   build_c
@@ -272,9 +357,9 @@ main() {
   c_v1="$(best_of c      "$C_BIN"   "$DATA_V1" "$REPO_C")"
 
   # v2 incremental (same repos)
-  rs_v2="$(best_of rust "$RS_BIN" "$DATA_V2" "$REPO_RS")"
-  cpp_v2="$(best_of cpp  "$CPP_BIN" "$DATA_V2" "$REPO_CPP")"
-  c_v2="$(best_of c      "$C_BIN"   "$DATA_V2" "$REPO_C")"
+  rs_v2="$(best_of rust "$RS_BIN" "$DATA_V2" "$REPO_RS" "$DATA_V1")"
+  cpp_v2="$(best_of cpp  "$CPP_BIN" "$DATA_V2" "$REPO_CPP" "$DATA_V1")"
+  c_v2="$(best_of c      "$C_BIN"   "$DATA_V2" "$REPO_C" "$DATA_V1")"
 
   pr() {
     local impl="$1"; local phase="$2"; local line="$3"
